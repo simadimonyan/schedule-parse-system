@@ -2,6 +2,7 @@ package app.service.schedule;
 
 import app.service.cache.CacheService;
 import app.service.max.MaxService;
+import app.service.portfolio.TeacherPortfolioService;
 import app.service.persistence.SchedulePersistenceService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,12 +16,21 @@ public class ScheduleService {
     private final SchedulePersistenceService schedulePersistenceService;
     private final CacheService cacheService;
     private final MaxService maxService;
+    private final TeacherPortfolioService portfolioService;
 
     @Autowired
-    public ScheduleService(SchedulePersistenceService schedulePersistenceService, CacheService cacheService, MaxService maxService) {
+    public ScheduleService(SchedulePersistenceService schedulePersistenceService, CacheService cacheService,
+                           MaxService maxService, TeacherPortfolioService portfolioService) {
         this.schedulePersistenceService = schedulePersistenceService;
         this.cacheService = cacheService;
         this.maxService = maxService;
+        this.portfolioService = portfolioService;
+    }
+
+    // По умолчанию запуск только через API. Для автосбора задайте cron в окружении сервера.
+    @Scheduled(cron = "${schedule.sync.portfolios.cron:-}", zone = "Europe/Moscow")
+    public void loadAndPersistPortfolios() {
+        portfolioService.loadAndPersistPortfolios();
     }
 
     // ночь 00:00 с воскресенье на понедельник

@@ -1,5 +1,6 @@
 package app.controller.webhook;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import app.repository.models.dto.minio.MinioEvent;
 import app.service.cache.CacheService;
 import app.service.persistence.SchedulePersistenceService;
@@ -14,6 +15,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @Slf4j
 @RestController
+@ConditionalOnProperty(name = "schedule.s3.enabled", havingValue = "false", matchIfMissing = true)
 @RequestMapping("/minio-webhook")
 public class WebhookController {
 

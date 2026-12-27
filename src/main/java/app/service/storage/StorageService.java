@@ -7,6 +7,7 @@ import io.minio.messages.NotificationConfiguration;
 import io.minio.messages.QueueConfiguration;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.InputStream;
@@ -18,23 +19,20 @@ import java.util.List;
 public class StorageService {
 
     private final MinioClient client;
+    private final String bucket;
 
     @Autowired
-    public StorageService(MinioClient client) {
+    public StorageService(MinioClient client, @Value("${schedule.s3.enabled:false}") boolean s3Enabled,
+                          @Value("${S3_BUCKET:schedule}") String bucket) {
         this.client = client;
-        setupWebhook();
+        this.bucket = s3Enabled ? bucket : "schedule";
+        if (!s3Enabled) setupWebhook();
     }
 
     public InputStream getObjectByName(String fileName) {
         try {
-//            Iterable<Result<Item>> results =
-//                    client.listObjects(ListObjectsArgs.builder()
-//                            .bucket("schedule").maxKeys(1).build());
-//
-//            Item object = results.iterator().next().get();
-
             return client.getObject(GetObjectArgs.builder()
-                    .bucket("schedule").object(fileName).build());
+                    .bucket(bucket).object(fileName).build());
         } catch (Exception e) {
             System.out.println("Exception occurred while downloading: " + e);
             return null;

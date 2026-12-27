@@ -11,6 +11,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.util.UriUtils;
+
+import java.nio.charset.StandardCharsets;
 
 @Slf4j
 @RestController
@@ -38,7 +41,19 @@ public class TeacherController {
     @GetMapping("/search")
     public ResponseEntity<TeachersResponse> search(@RequestParam(value = "department", required = false) String department) {
         log.info("GET Запрос: /api/v1/teachers?department={}", department);
-        return ResponseEntity.ok(teacherMapper.toTeachersResponse(persistenceService.getTeachers(department)));
+        var teachers = persistenceService.getTeachers(department);
+        // iOS 1.5.x percent-encoded department before passing it to URLQueryItem.
+        // Try the exact name first, including literal percent signs and pluses.
+        if (teachers.isEmpty() && department != null && department.contains("%")) {
+            String decoded;
+            try {
+                decoded = UriUtils.decode(department, StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException malformedEscape) {
+                decoded = department;
+            }
+            if (!decoded.equals(department)) teachers = persistenceService.getTeachers(decoded);
+        }
+        return ResponseEntity.ok(teacherMapper.toTeachersResponse(teachers));
     }
 
     @GetMapping("/schedule")

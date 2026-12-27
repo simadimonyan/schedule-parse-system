@@ -4,34 +4,45 @@ on:
   push:
     branches: [ production ]
 
+permissions:
+  contents: read
+
+concurrency: deploy-backend-beget
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
     environment: Beget
-    
+    timeout-minutes: 18
     steps:
-    - name: Checkout production branch
-      uses: actions/checkout@v4
-      with:
-        ref: production
-    
-    - name: Deploy to Beget via SSH
-      uses: appleboy/scp-action@v0.1.3
-      with:
-        host: ${{ secrets.BEGET_SSH_HOST }}
-        username: ${{ secrets.BEGET_SSH_USER }}
-        password: ${{ secrets.BEGET_SSH_PASSWORD }}
-        source: "src/main/java/"
-        target: ${{ secrets.BEGET_DEPLOY_PATH }}
-        overwrite: true
-        strip_components: 3
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
 
-    - name: Restart application
-      uses: appleboy/ssh-action@v1.0.3
-      with:
-        host: ${{ secrets.BEGET_SSH_HOST }}
-        username: ${{ secrets.BEGET_SSH_USER }}
-        password: ${{ secrets.BEGET_SSH_PASSWORD }}
-        script: |
-          cd /root/schedule-parse-system/
-          bash restart-services.sh
+      - name: Prepare backend sources
+        run: |
+          git ls-tree -r HEAD^ -- src/main/java build.gradle.kts src/main/resources/portfolio > previous.tree
+          tar -czf "$RUNNER_TEMP/source.tgz" src/main/java build.gradle.kts src/main/resources/portfolio previous.tree .github/scripts/apply-sources.sh
+          if ! command -v sshpass >/dev/null; then sudo apt-get install -y sshpass; fi
+
+      - name: Transfer sources to Beget and restart app
+        env:
+          HOST: ${{ secrets.BEGET_SSH_HOST }}
+          LOGIN: ${{ secrets.BEGET_SSH_USER }}
+          SSHPASS: ${{ secrets.BEGET_SSH_PASSWORD }}
+          JAVA_PATH: ${{ secrets.BEGET_DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          test "${JAVA_PATH%/}" = /root/schedule-parse-system/src/main/java
+          known="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$known" 2>/dev/null
+          test "$(ssh-keygen -lf "$known" | awk '{print $2}')" = 'SHA256:kPSOGiZQ/FopyVDlOJ8RqXJYnkdwAD/5P+ersFTkhN8'
+          sshpass -e ssh -o UserKnownHostsFile="$known" -o StrictHostKeyChecking=yes -o ConnectTimeout=12 \
+            -l "$LOGIN" "$HOST" 'set -eu
+              cd /root/schedule-parse-system
+              umask 077
+              stage=$(mktemp -d .sources.XXXXXXXX)
+              tar -xzf - -C "$stage"
+              bash "$stage/.github/scripts/apply-sources.sh" "$stage"
+            ' < "$RUNNER_TEMP/source.tgz"

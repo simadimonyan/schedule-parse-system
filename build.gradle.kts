@@ -15,6 +15,11 @@ dependencies {
 
     // HTML parser
     implementation("org.jsoup:jsoup:1.22.1")
+    implementation("org.apache.pdfbox:pdfbox:3.0.8") {
+        exclude(group = "commons-logging", module = "commons-logging")
+    }
+    runtimeOnly("com.github.jai-imageio:jai-imageio-jpeg2000:1.4.0")
+    implementation("org.openpnp:opencv:4.9.0-0")
 
     // JUnit
     testImplementation(platform("org.junit:junit-bom:5.9.1"))

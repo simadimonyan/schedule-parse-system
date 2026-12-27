@@ -1,5 +1,6 @@
 package app.repository.models.dto.mappers;
 
+import app.configuration.PublicTeacherDirectory;
 import app.repository.models.dto.api.teacher.TeacherResponse;
 import app.repository.models.dto.api.teacher.TeachersResponse;
 import app.repository.models.entity.Teacher;
@@ -11,8 +12,15 @@ import java.util.List;
 @Component
 public class TeacherMapper {
 
+    private final PublicTeacherDirectory directory;
+
+    public TeacherMapper(PublicTeacherDirectory directory) {
+        this.directory = directory;
+    }
+
     public TeacherResponse toTeacherResponse(Teacher teacher) {
-        return new TeacherResponse(teacher.getId(), teacher.getLabel(), teacher.getDepartment());
+        return new TeacherResponse(teacher.getId(), teacher.getLabel(), teacher.getDepartment(),
+                directory.lookup(teacher.getId(), teacher.getLabel()));
     }
 
     public TeachersResponse toTeachersResponse(List<Teacher> teachers) {

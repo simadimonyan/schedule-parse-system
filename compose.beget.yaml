@@ -1,0 +1,17 @@
+# Opt-in Beget deployment overlay. Does not modify the default local composition.
+services:
+  minio: !reset null
+  app:
+    environment:
+      SCHEDULE_S3_ENABLED: "true"
+      SCHEDULE_S3_LOCAL: "false"
+      S3_ENDPOINT: ${S3_ENDPOINT:-https://s3.ru1.storage.beget.cloud}
+      S3_REGION: ${S3_REGION:-ru1}
+      S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET first}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?Set S3_ACCESS_KEY first}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?Set S3_SECRET_KEY first}
+      SCHEDULE_PORTFOLIO_PUBLIC_BASE: ${SCHEDULE_PORTFOLIO_PUBLIC_BASE:-https://api.myimsit.ru/schedule}
+      SPRING_DATASOURCE_PASSWORD: ${SPRING_DATASOURCE_PASSWORD:-${POSTGRES_PASSWORD}}
+      SPRING_DATA_REDIS_PASSWORD: ${SPRING_DATA_REDIS_PASSWORD:-${REDIS_USER_PASSWORD}}
+      SCHEDULE_ACCESS_TOKEN: ${SCHEDULE_ACCESS_TOKEN:?Set the schedule client token}
+      SCHEDULE_ADMIN_TOKEN: ${SCHEDULE_ADMIN_TOKEN:?Set the schedule admin token}

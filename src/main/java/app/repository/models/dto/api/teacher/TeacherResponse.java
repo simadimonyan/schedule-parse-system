@@ -1,3 +1,6 @@
 package app.repository.models.dto.api.teacher;
 
-public record TeacherResponse(Long id, String label, String department) {}
+import com.fasterxml.jackson.annotation.JsonInclude;
+
+public record TeacherResponse(Long id, String label, String department,
+        @JsonInclude(JsonInclude.Include.NON_NULL) TeacherPortfolio portfolio) {}

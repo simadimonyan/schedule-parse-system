@@ -29,7 +29,8 @@ public class ScheduleMapper {
                     s.getTimePeriod(),
                     s.getWeekCount(),
                     groupMapper.toGroupResponse(s.getGroup()),
-                    s.getLessonCount(),
+                    // iOS 1.5.1 requires an integer. Legacy Android treats an unknown number as 0.
+                    s.getLessonCount() == null ? 0 : s.getLessonCount(),
                     s.getLessonType(),
                     s.getLessonName(),
                     s.getPinnedDate(),

@@ -61,3 +61,7 @@ pom.xml.versionsBackup
 release.properties
 replay_pid*
 volumes
+**/.env.*
+**/.venv*
+**/__pycache__
+**/*.env
