@@ -29,8 +29,15 @@ jobs:
           base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/beget-deploy.yml/runs?event=push&branch=production&status=success&per_page=1" --jq '.workflow_runs[0].head_sha')
           [[ "$base" =~ ^[0-9a-f]{40}$ ]]
           git merge-base --is-ancestor "$base" HEAD
-          git ls-tree -r "$base" -- src/main/java build.gradle.kts src/main/resources/portfolio > previous.tree
-          tar -czf "$RUNNER_TEMP/source.tgz" src/main/java build.gradle.kts src/main/resources/portfolio previous.tree .github/scripts/apply-sources.sh
+          # Only deploy source files. Keep the production Dockerfile, settings and credentials on Beget.
+          paths=(src/main/java src/test/java build.gradle.kts src/main/resources/portfolio)
+          mkdir baseline
+          git ls-tree -r --name-only "$base" -- "${paths[@]}" | while read -r path; do
+            mkdir -p "baseline/$(dirname "$path")"
+            git show "$base:$path" > "baseline/$path"
+          done
+          git rev-parse --short=12 HEAD > revision
+          tar -czf "$RUNNER_TEMP/source.tgz" "${paths[@]}" baseline revision .github/scripts/apply-sources.sh
           if ! command -v sshpass >/dev/null; then sudo apt-get install -y sshpass; fi
 
       - name: Transfer sources to Beget and restart app
@@ -50,57 +57,12 @@ jobs:
           known="$RUNNER_TEMP/known_hosts"
           echo 'schedule-beget ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICc0SOBRqMw2lZ2fGDBSUIDXfFR0TFORwfugNtC6GU92' > "$known"
           echo 'Connecting to Beget with the pinned server key'
-          remote=$(cat <<'REMOTE'
-          set -eu
-          # The Compose project moved with the server. Use its active source mount.
-          project=
-          for id in $(docker ps -q --filter label=com.docker.compose.service=app); do
-            dir=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/service/schedule-parse-service"}}{{.Source}}{{end}}{{end}}' "$id")
-            if test -z "$dir" || ! test -f "$dir/src/main/java/app/service/schedule/ScheduleService.java"; then
-              continue
-            fi
-            test -z "$project" || { echo "Multiple schedule containers found"; exit 1; }
-            project=$dir
-          done
-          if test -z "$project"; then
-            echo "Examining the active Academy Compose service"
-            docker inspect -f 'Service {{index .Config.Labels "com.docker.compose.service"}} project {{index .Config.Labels "com.docker.compose.project"}} cwd {{.Config.WorkingDir}}' academy-app-1
-            root=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' academy-app-1)
-            test "$root" = /opt/academy/current || { echo "Unexpected Compose project root"; exit 1; }
-            cd "$root"
-            docker inspect -f 'App mount targets: {{range .Mounts}}{{.Destination}} {{end}}' academy-app-1
-            docker inspect -f '{{json .Config.Cmd}} {{json .Config.Entrypoint}}' academy-app-1 | grep -oE 'bootRun|gradle|java|[[:alnum:]_.-]+[.]jar' | head -8 || :
-            docker compose -p academy config --format json 2>/dev/null | python3 -c '
-          import json, os,sys,pathlib,re
-          app=json.load(sys.stdin)["services"]["app"]
-          build=app.get("build") or {}
-          print("Has image name",bool(app.get("image")),"mount count",len(app.get("volumes",[])))
-          print("Config keys", sorted(k for k in app.get("environment",{}) if k.startswith(("S3_","SCHEDULE_S3","SPRING_CONFIG","MINIO_"))))
-          context=build.get("context")
-          if context:
-           p=pathlib.Path(context)
-           print("Source build context",p.relative_to(pathlib.Path.cwd()),"Dockerfile",build.get("dockerfile","Dockerfile"))
-           dockerfile=p/build.get("dockerfile","Dockerfile")
-           if dockerfile.is_file():
-            for line in dockerfile.read_text().splitlines():
-             if line.strip().split(" ")[0] in ["FROM","WORKDIR","COPY","CMD","ENTRYPOINT","RUN"] and not re.search("pass|token|key|secret|env|://",line,re.I):
-              print("Build instruction",line[:160])
-           for a in ("build.gradle.kts","settings.gradle.kts","src/main/java/app/service/schedule/ScheduleService.java","src/main/java/app/service/max/MaxService.java","src/main/resources/application.properties"):
-            print(a, "exists" if (p/a).is_file() else "absent")
-          print("Known build files", [str(f) for pattern in ("*/build.gradle.kts","build.gradle.kts","*/Dockerfile","Dockerfile") for f in pathlib.Path(".").glob(pattern)][:16])
-          '
-            echo "Deployment requires the current Academy layout"
-            exit 1
-          fi
-          cd "$project"
-          test -f settings.gradle.kts && test -f src/main/java/app/service/max/MaxService.java || { echo "Incomplete backend checkout"; exit 1; }
-          echo "Verified SSH connection and active scheduling project"
-          umask 077
-          stage=$(mktemp -d .sources.XXXXXXXX)
-          tar -xzf - -C "$stage"
-          bash "$stage/.github/scripts/apply-sources.sh" "$stage"
-          REMOTE
-          )
           sshpass -e ssh -o UserKnownHostsFile="$known" -o HostKeyAlias=schedule-beget -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=25 -o ConnectionAttempts=2 -o NumberOfPasswordPrompts=1 \
-            -l "$LOGIN" "$api_address" "$remote" < "$RUNNER_TEMP/source.tgz"
+            -l "$LOGIN" "$api_address" 'set -eu
+              umask 077
+              cd /opt/academy/current
+              stage=$(mktemp -d .sources.XXXXXXXX)
+              tar -xzf - -C "$stage"
+              bash "$stage/.github/scripts/apply-sources.sh" "$stage"
+            ' < "$RUNNER_TEMP/source.tgz"

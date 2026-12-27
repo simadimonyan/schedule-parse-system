@@ -1,109 +1,143 @@
 #!/usr/bin/env bash
-# Run inside the existing, bind-mounted Compose project. The image starts Gradle bootRun.
+# Run on Beget in the existing Academy Compose project. Only the app service changes.
 set -euo pipefail
 umask 077
 stage=${1:?Expected the staged source directory}
 [[ $stage =~ ^\.sources\.[A-Za-z0-9]+$ && -d $stage && ! -L $stage ]]
 cleanup() {
-    # Only this invocation's private mktemp directory, never the project or its volumes.
     find "$stage" -depth -delete
 }
 trap cleanup EXIT
-test -s "$stage/previous.tree"
-test -s "$stage/src/main/resources/portfolio/haarcascade_frontalface_default.xml"
-echo "Checking Compose service and mount"
-test -f settings.gradle.kts
-test -f src/main/resources/application.properties
-docker compose config --quiet 2>/dev/null || { echo "Invalid service configuration"; exit 1; }
-container=$(docker compose ps -q app)
-test -n "$container" || { echo "Compose did not identify the running app"; exit 1; }
-mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/service/schedule-parse-service"}}{{.Source}}{{end}}{{end}}' "$container")
-test "$mount" = "$PWD" || { echo "Wrong bind mount"; exit 1; }
-docker inspect -f '{{json .Config.Cmd}}' "$container" | grep 'bootRun' >/dev/null || { echo "Running app does not use bootRun"; exit 1; }
+revision=$(cat "$stage/revision")
+[[ $revision =~ ^[0-9a-f]{12}$ ]]
 exec 8> .source-deploy.lock
 flock -n 8
+compose() { docker compose -p academy "$@"; }
+fail() { echo "$1" >&2; exit 1; }
 
-# The private credentials are provisioned on Beget. Never interpret them as shell input.
+echo "Checking the active Academy deployment"
+container=$(compose ps -q app)
+[[ -n $container && $(docker inspect -f '{{.Name}}' "$container") == /academy-app-1 ]]
+[[ $(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$container") == "$PWD" ]]
+[[ -s backend/src/main/java/app/service/schedule/ScheduleService.java && -f backend/Dockerfile ]]
+test -s "$stage/src/main/resources/portfolio/haarcascade_frontalface_default.xml"
+previous=$(docker inspect -f '{{.Image}}' "$container")
+target=$(docker inspect -f '{{.Config.Image}}' "$container")
+[[ $(docker image inspect -f '{{.Id}}' "$target") == "$previous" ]] || fail "Running app image tag has drifted"
+compose config --format json | python3 -c '
+import json,sys,os
+app=json.load(sys.stdin)["services"]["app"]
+assert app["image"]==sys.argv[1] and os.path.samefile(app["build"]["context"],"backend"),"Unexpected app build context"
+' "$target"
+backup=$(mktemp -d "/opt/academy/backups/schedule-$revision.XXXXXXXX")
+mkdir -p "$backup/old" "$stage/build"
+printf '%s\n' "$previous" > "$backup/image"
+cp -a backend/{Dockerfile,settings.gradle.kts,build.gradle.kts,src} "$stage/build/"
+if [[ -f backend/.dockerignore ]]; then cp backend/.dockerignore "$stage/build/"; fi
+
+# Keep host-only work. Apply only the Git delta and abort on overlapping edits.
+echo "Merging source changes into a private build directory"
+touch "$backup/changed"
+while read -r path; do
+    [[ $path =~ ^(build\.gradle\.kts|src/(main|test)/java/[A-Za-z0-9_/]+\.java|src/main/resources/portfolio/[A-Za-z0-9_]+\.xml)$ ]] || fail "Unexpected source path"
+    file="$stage/build/$path"
+    base="$stage/baseline/$path"
+    next="$stage/$path"
+    [[ ! -L $file && ! -L $next ]]
+    cmp -s "$file" "$next" && continue
+    if [[ -f $file ]]; then
+        cmp -s "$base" "$next" && continue
+        (cd backend && cp -p --parents "$path" "$backup/old/")
+        if ! cmp -s "$base" "$file"; then
+            [[ -f $base ]] || fail "Conflicting new file $path"
+            echo "Merging host changes in $path"
+            git merge-file "$file" "$base" "$next" || fail "Conflicting host changes in $path"
+        else
+            cp "$next" "$file"
+        fi
+    else
+        install -D -m 644 "$next" "$file"
+    fi
+    echo "$path" >> "$backup/changed"
+done < <(cd "$stage" && find src/main/java src/test/java src/main/resources/portfolio build.gradle.kts -type f)
+
+# This private file never enters the source archive or Docker build context.
 config=volumes/runtime/beget.properties
-backup=$(mktemp -d "$HOME/schedule-backup.XXXXXXXX")
 if [[ ! -e $config ]]; then
-    echo "Checking first-time Beget configuration"
     [[ ! -L volumes && ! -L volumes/runtime && ! -L $config ]]
-    install -d -m 700 volumes/runtime
+    mkdir -p volumes/runtime
     runuser -u schedule-codex -- head -c 4096 /home/schedule-codex/.config/my-academy/beget.properties |
         awk -F= '
           /^S3_(BUCKET|ACCESS_KEY|SECRET_KEY)=[a-zA-Z0-9._+\/-]+$/ && !seen[$1]++ { print; count++; next }
           { exit 1 }
           END { if (count != 3) exit 1 }
-        ' > "$backup/beget.tmp"
-    printf '%s\n' 'schedule.s3.enabled=true' >> "$backup/beget.tmp"
-    install -m 600 "$backup/beget.tmp" "$config"
-    unlink "$backup/beget.tmp"
+        ' > "$stage/beget.tmp"
+    printf '%s\n' 'schedule.s3.enabled=true' >> "$stage/beget.tmp"
+    install -m 600 "$stage/beget.tmp" "$config"
 fi
 [[ -f $config && ! -L $config && $(stat -c %a "$config") == 600 ]]
 grep -qx 'schedule.s3.enabled=true' "$config"
+override=compose.override.yaml
+cat > "$stage/override" <<'YAML'
+services:
+  app:
+    volumes:
+      - ./volumes/runtime/beget.properties:/app/volumes/runtime/beget.properties:ro
+YAML
+if [[ -e $override ]]; then
+    cmp -s "$override" "$stage/override" || fail "Keep existing Compose override; configuration needs merging"
+else
+    [[ ! -e compose.override.yml && ! -L $override ]] || fail "Another Compose override is present"
+    touch "$stage/add-override"
+fi
+compose -f compose.yaml -f "$stage/override" config --quiet
 
-# Preserve host-only Java fixes, and stop on conflicts with files changed in this release.
-echo "Checking source differences"
-mkdir -p "$backup/old"
-cp settings.gradle.kts "$stage/"
-while read -r path; do
-    [[ $path =~ ^(build\.gradle\.kts|src/main/java/[A-Za-z0-9_/]+\.java|src/main/resources/portfolio/[A-Za-z0-9_]+\.xml)$ && ! -L $path ]]
-    if [[ -f $path ]]; then
-        cmp -s "$path" "$stage/$path" && continue
-        previous=$(awk -v path="$path" '$4==path {print $3}' "$stage/previous.tree")
-        if [[ -n $previous && $(git hash-object "$stage/$path") == "$previous" ]]; then
-            cp "$path" "$stage/$path"
-            continue
-        fi
-        if [[ -z $previous || $(git hash-object "$path") != "$previous" ]]; then
-            echo "Conflicting server file: $path"
-            exit 1
-        fi
-        cp --parents "$path" "$backup/old/"
-    fi
-    echo "$path" >> "$backup/changed"
-done < <(cd "$stage" && find src/main/java src/main/resources/portfolio build.gradle.kts -type f)
-touch "$backup/changed"
-
-# Resolve dependencies and compile before interrupting traffic.
-echo "Compiling incoming sources"
-cat > "$stage/resolve.gradle" <<'GRADLE'
-allprojects { afterEvaluate {
-    tasks.register('resolveBackendRuntime') { doLast { configurations.runtimeClasspath.resolve() } }
-} }
-GRADLE
-if ! docker exec -w "/service/schedule-parse-service/$stage" "$container" \
-    gradle --no-daemon --max-workers=2 -I resolve.gradle classes resolveBackendRuntime > "$backup/compile.log" 2>&1; then
-    echo 'Compilation failed, live sources unchanged'
-    grep -E '^(FAILURE|Execution failed for task|> Could not resolve [a-zA-Z0-9.-]+:|[^ ]+\.java:[0-9]+: error:|.*Gradle build daemon disappeared)' "$backup/compile.log" | head -8 | cut -c1-160 || :
+echo "Building and testing the backend on Beget before switching traffic"
+candidate=academy-schedule:$revision
+if ! docker build --progress=plain -t "$candidate" "$stage/build" > "$backup/compile.log" 2>&1; then
+    echo 'Build failed; live app unchanged'
+    grep -E 'error: |Execution failed|> Could not (resolve|find)|[.]java:[0-9]+| FAILED$|FAILURE:|failed to solve:' "$backup/compile.log" | head -15 | cut -c1-158 || :
     exit 1
 fi
-
+docker tag "$previous" "academy-schedule:before-$revision"
+restart() {
+    compose up -d --no-deps --no-build --pull never --force-recreate app
+}
 rollback() {
-    echo 'Restoring previous application sources'
+    echo "Restoring prior backend image and sources"
+    docker tag "$previous" "$target"
+    if [[ -f $stage/add-override ]] && cmp -s "$override" "$stage/override"; then unlink "$override"; fi
     while read -r path; do
         if [[ -f "$backup/old/$path" ]]; then
-            cp "$backup/old/$path" "$path"
-        elif [[ -f $path ]] && cmp -s "$path" "$stage/$path"; then
-            unlink "$path"
+            cp -p "$backup/old/$path" "backend/$path"
+        elif cmp -s "backend/$path" "$stage/build/$path"; then
+            unlink "backend/$path"
         fi
     done < "$backup/changed"
-    docker compose restart app
+    if [[ -f $stage/switched ]]; then restart; fi
 }
 trap 'rollback; cleanup' EXIT
+if [[ -f $stage/add-override ]]; then install -m 600 "$stage/override" "$override"; fi
+compose config --format json | python3 -c '
+import json,sys
+assert any(v.get("target")=="/app/volumes/runtime/beget.properties" and v.get("read_only") for v in json.load(sys.stdin)["services"]["app"].get("volumes",[]))
+'
 while read -r path; do
-    install -D -m 644 "$stage/$path" "$path"
+    install -D -m 644 "$stage/build/$path" "backend/$path"
 done < "$backup/changed"
-docker compose restart app
-since=$(docker inspect -f '{{.State.StartedAt}}' "$container")
+docker tag "$candidate" "$target"
+touch "$stage/switched"
+restart
+container=$(compose ps -q app)
+[[ $(docker inspect -f '{{.Image}}' "$container") == "$(docker image inspect -f '{{.Id}}' "$candidate")" ]]
 for attempt in {1..60}; do
-    if docker logs --since "$since" --tail 500 "$container" 2>&1 | grep -E 'Loaded [1-9][0-9]* teacher profiles from S3' >/dev/null &&
+    if docker logs --tail 1500 "$container" 2>&1 | grep -E 'Loaded [1-9][0-9]* teacher profiles from S3' >/dev/null &&
        [[ $(curl -sS --max-time 6 -o /dev/null -w '%{http_code}' https://api.myimsit.ru/schedule/api/v1/teachers/search) == 403 ]]; then
         trap cleanup EXIT
-        echo 'Application online, S3 portfolios loaded'
+        echo "Application online, S3 portfolios loaded"
         exit 0
     fi
     sleep 4
 done
+docker logs --tail 300 "$container" 2>&1 | grep -Eo '([a-zA-Z0-9.]+Exception|[a-zA-Z0-9.]+Error|S3 portfolio refresh failed)' | sort -u | head -12 || :
 exit 1
