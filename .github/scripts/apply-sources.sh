@@ -11,13 +11,15 @@ cleanup() {
 trap cleanup EXIT
 test -s "$stage/previous.tree"
 test -s "$stage/src/main/resources/portfolio/haarcascade_frontalface_default.xml"
+echo "Checking Compose service and mount"
 test -f settings.gradle.kts
 test -f src/main/resources/application.properties
-docker compose config --quiet
+docker compose config --quiet 2>/dev/null || { echo "Invalid service configuration"; exit 1; }
 container=$(docker compose ps -q app)
-test -n "$container"
+test -n "$container" || { echo "Compose did not identify the running app"; exit 1; }
 mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/service/schedule-parse-service"}}{{.Source}}{{end}}{{end}}' "$container")
-test "$mount" = "$PWD"
+test "$mount" = "$PWD" || { echo "Wrong bind mount"; exit 1; }
+docker inspect -f '{{json .Config.Cmd}}' "$container" | grep 'bootRun' >/dev/null || { echo "Running app does not use bootRun"; exit 1; }
 exec 8> .source-deploy.lock
 flock -n 8
 
@@ -74,6 +76,7 @@ GRADLE
 if ! docker exec -w "/service/schedule-parse-service/$stage" "$container" \
     gradle --no-daemon --max-workers=2 -I resolve.gradle classes resolveBackendRuntime > "$backup/compile.log" 2>&1; then
     echo 'Compilation failed, live sources unchanged'
+    grep -E '^(FAILURE|Execution failed for task|> Could not resolve [a-zA-Z0-9.-]+:|[^ ]+\.java:[0-9]+: error:|.*Gradle build daemon disappeared)' "$backup/compile.log" | head -8 | cut -c1-160 || :
     exit 1
 fi
 

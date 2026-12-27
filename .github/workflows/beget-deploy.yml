@@ -38,10 +38,8 @@ jobs:
           HOST: ${{ secrets.BEGET_SSH_HOST }}
           LOGIN: ${{ secrets.BEGET_SSH_USER }}
           SSHPASS: ${{ secrets.BEGET_SSH_PASSWORD }}
-          JAVA_PATH: ${{ secrets.BEGET_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          test "${JAVA_PATH%/}" = /root/schedule-parse-system/src/main/java || { echo "Unexpected backend path"; exit 1; }
           api_address=$(getent ahostsv4 api.myimsit.ru | awk 'NR==1 {print $1}')
           test -n "$api_address"
           if ! getent ahostsv4 "$HOST" | awk '{print $1}' | grep -Fx "$api_address" >/dev/null; then
@@ -52,13 +50,33 @@ jobs:
           known="$RUNNER_TEMP/known_hosts"
           echo 'schedule-beget ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICc0SOBRqMw2lZ2fGDBSUIDXfFR0TFORwfugNtC6GU92' > "$known"
           echo 'Connecting to Beget with the pinned server key'
+          remote=$(cat <<'REMOTE'
+          set -eu
+          # The Compose project moved with the server. Use its active source mount.
+          project=
+          for id in $(docker ps -q --filter label=com.docker.compose.service=app); do
+            dir=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/service/schedule-parse-service"}}{{.Source}}{{end}}{{end}}' "$id")
+            if test -z "$dir" || ! test -f "$dir/src/main/java/app/service/schedule/ScheduleService.java"; then
+              continue
+            fi
+            test -z "$project" || { echo "Multiple schedule containers found"; exit 1; }
+            project=$dir
+          done
+          if test -z "$project"; then
+            echo "No matching schedule source mount on a running Compose app"
+            docker ps --format '{{.Names}}' | grep -Ei '(^app$|schedul|rasp|^app[-_]|[-_]app[-_])' || :
+            docker inspect -f 'Working directory: {{.Config.WorkingDir}}; mount targets: {{range .Mounts}}{{.Destination}} {{end}}' app 2>/dev/null || :
+            exit 1
+          fi
+          cd "$project"
+          test -f settings.gradle.kts && test -f src/main/java/app/service/max/MaxService.java || { echo "Incomplete backend checkout"; exit 1; }
+          echo "Verified SSH connection and active scheduling project"
+          umask 077
+          stage=$(mktemp -d .sources.XXXXXXXX)
+          tar -xzf - -C "$stage"
+          bash "$stage/.github/scripts/apply-sources.sh" "$stage"
+          REMOTE
+          )
           sshpass -e ssh -o UserKnownHostsFile="$known" -o HostKeyAlias=schedule-beget -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=25 -o ConnectionAttempts=2 -o NumberOfPasswordPrompts=1 \
-            -l "$LOGIN" "$api_address" 'set -eu
-              cd /root/schedule-parse-system
-              echo "Verified SSH connection and project root"
-              umask 077
-              stage=$(mktemp -d .sources.XXXXXXXX)
-              tar -xzf - -C "$stage"
-              bash "$stage/.github/scripts/apply-sources.sh" "$stage"
-            ' < "$RUNNER_TEMP/source.tgz"
+            -l "$LOGIN" "$api_address" "$remote" < "$RUNNER_TEMP/source.tgz"
