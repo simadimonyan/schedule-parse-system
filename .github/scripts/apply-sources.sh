@@ -81,8 +81,11 @@ override=compose.override.yaml
 cat > "$stage/override" <<'YAML'
 services:
   app:
-    volumes:
-      - ./volumes/runtime/beget.properties:/app/volumes/runtime/beget.properties:ro
+    env_file:
+      - ./volumes/runtime/beget.properties
+    environment:
+      SCHEDULE_S3_ENABLED: "true"
+      SCHEDULE_S3_LOCAL: "false"
 YAML
 if [[ -e $override ]]; then
     cmp -s "$override" "$stage/override" || fail "Keep existing Compose override; configuration needs merging"
@@ -103,9 +106,17 @@ if ! BUILDKIT_PROGRESS=plain docker build -t "$candidate" "$stage/build" > "$bac
     echo "Build log lines: $(wc -l < "$backup/compile.log")"
     exit 1
 fi
+# Validate S3 delivery to the image user before touching the live process.
+docker run --name "academy-config-$revision" --rm --network none \
+    --env-file "$config" -e SCHEDULE_S3_ENABLED=true -v "$PWD/$config:/app/$config:ro" \
+    --entrypoint sh "$candidate" -ec '
+      test "$SCHEDULE_S3_ENABLED" = true && test -n "$S3_ACCESS_KEY" && test -n "$S3_SECRET_KEY" && test -n "$S3_BUCKET" || exit 1
+      if test -r ./volumes/runtime/beget.properties; then echo "Image can read the old mount"; else echo "Image user cannot read the old mount"; fi
+      echo "Verified S3 environment in candidate"
+    '
 docker tag "$previous" "academy-schedule:before-$revision"
 restart() {
-    compose up -d --no-deps --no-build --pull never --force-recreate app
+    compose up -d --no-deps --no-build --pull never --force-recreate app > "$backup/restart.log" 2>&1
 }
 rollback() {
     echo "Restoring prior backend image and sources"
@@ -124,7 +135,9 @@ trap 'rollback; cleanup' EXIT
 if [[ -f $stage/add-override ]]; then install -m 600 "$stage/override" "$override"; fi
 compose config --format json | python3 -c '
 import json,sys
-assert any(v.get("target")=="/app/volumes/runtime/beget.properties" and v.get("read_only") for v in json.load(sys.stdin)["services"]["app"].get("volumes",[]))
+env=json.load(sys.stdin)["services"]["app"]["environment"]
+assert env.get("SCHEDULE_S3_ENABLED")=="true" and env.get("SCHEDULE_S3_LOCAL")=="false"
+assert all(env.get(k) for k in ("S3_BUCKET","S3_ACCESS_KEY","S3_SECRET_KEY"))
 '
 while read -r path; do
     install -D -m 644 "$stage/build/$path" "backend/$path"
@@ -134,6 +147,8 @@ touch "$stage/switched"
 restart
 container=$(compose ps -q app)
 [[ $(docker inspect -f '{{.Image}}' "$container") == "$(docker image inspect -f '{{.Id}}' "$candidate")" ]]
+docker exec "$container" sh -ec 'test "$SCHEDULE_S3_ENABLED" = true && test -n "$S3_BUCKET" && test -n "$S3_SECRET_KEY" && test -n "$S3_ACCESS_KEY"'
+echo "Verified S3 environment in app"
 for attempt in {1..60}; do
     if docker logs --tail 1500 "$container" 2>&1 | grep -E 'Loaded [1-9][0-9]* teacher profiles from S3' >/dev/null &&
        [[ $(curl -sS --max-time 6 -o /dev/null -w '%{http_code}' https://api.myimsit.ru/schedule/api/v1/teachers/search) == 403 ]]; then
@@ -141,7 +156,8 @@ for attempt in {1..60}; do
         echo "Application online, S3 portfolios loaded"
         exit 0
     fi
+    if docker logs --tail 500 "$container" 2>&1 | grep -F "S3 portfolio refresh failed" >/dev/null; then break; fi
     sleep 4
 done
-docker logs --tail 300 "$container" 2>&1 | grep -Eo '([a-zA-Z0-9.]+Exception|[a-zA-Z0-9.]+Error|S3 portfolio refresh failed)' | sort -u | head -12 || :
+docker logs --tail 1500 "$container" 2>&1 | grep -Eo '([a-zA-Z0-9.]+Exception|[a-zA-Z0-9.]+Error|S3 portfolio refresh failed|Started App|APPLICATION FAILED TO START|S3 workbook listing failed)' | sort -u | head -12 || :
 exit 1
