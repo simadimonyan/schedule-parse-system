@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency: deploy-backend-beget
 
@@ -17,12 +18,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Prepare backend sources
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git ls-tree -r HEAD^ -- src/main/java build.gradle.kts src/main/resources/portfolio > previous.tree
+          set -euo pipefail
+          base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/beget-deploy.yml/runs?event=push&branch=production&status=success&per_page=1" --jq '.workflow_runs[0].head_sha')
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$base" HEAD
+          git ls-tree -r "$base" -- src/main/java build.gradle.kts src/main/resources/portfolio > previous.tree
           tar -czf "$RUNNER_TEMP/source.tgz" src/main/java build.gradle.kts src/main/resources/portfolio previous.tree .github/scripts/apply-sources.sh
           if ! command -v sshpass >/dev/null; then sudo apt-get install -y sshpass; fi
 
@@ -34,13 +41,15 @@ jobs:
           JAVA_PATH: ${{ secrets.BEGET_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          test "${JAVA_PATH%/}" = /root/schedule-parse-system/src/main/java
+          test "${JAVA_PATH%/}" = /root/schedule-parse-system/src/main/java || { echo "Unexpected backend path"; exit 1; }
           known="$RUNNER_TEMP/known_hosts"
-          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$known" 2>/dev/null
-          test "$(ssh-keygen -lf "$known" | awk '{print $2}')" = 'SHA256:kPSOGiZQ/FopyVDlOJ8RqXJYnkdwAD/5P+ersFTkhN8'
-          sshpass -e ssh -o UserKnownHostsFile="$known" -o StrictHostKeyChecking=yes -o ConnectTimeout=12 \
+          echo 'schedule-beget ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICc0SOBRqMw2lZ2fGDBSUIDXfFR0TFORwfugNtC6GU92' > "$known"
+          echo 'Connecting to Beget with the pinned server key'
+          sshpass -e ssh -o UserKnownHostsFile="$known" -o HostKeyAlias=schedule-beget -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 -o ConnectionAttempts=3 -o NumberOfPasswordPrompts=1 \
             -l "$LOGIN" "$HOST" 'set -eu
               cd /root/schedule-parse-system
+              echo "Verified SSH connection and project root"
               umask 077
               stage=$(mktemp -d .sources.XXXXXXXX)
               tar -xzf - -C "$stage"
