@@ -42,12 +42,19 @@ jobs:
         run: |
           set -euo pipefail
           test "${JAVA_PATH%/}" = /root/schedule-parse-system/src/main/java || { echo "Unexpected backend path"; exit 1; }
+          api_address=$(getent ahostsv4 api.myimsit.ru | awk 'NR==1 {print $1}')
+          test -n "$api_address"
+          if ! getent ahostsv4 "$HOST" | awk '{print $1}' | grep -Fx "$api_address" >/dev/null; then
+            echo "::error::The Beget target differs from the production API host. Check the deployment environment."
+            exit 1
+          fi
+          echo 'Deployment target matches the production API'
           known="$RUNNER_TEMP/known_hosts"
           echo 'schedule-beget ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICc0SOBRqMw2lZ2fGDBSUIDXfFR0TFORwfugNtC6GU92' > "$known"
           echo 'Connecting to Beget with the pinned server key'
           sshpass -e ssh -o UserKnownHostsFile="$known" -o HostKeyAlias=schedule-beget -o StrictHostKeyChecking=yes \
-            -o ConnectTimeout=20 -o ConnectionAttempts=3 -o NumberOfPasswordPrompts=1 \
-            -l "$LOGIN" "$HOST" 'set -eu
+            -o ConnectTimeout=25 -o ConnectionAttempts=2 -o NumberOfPasswordPrompts=1 \
+            -l "$LOGIN" "$api_address" 'set -eu
               cd /root/schedule-parse-system
               echo "Verified SSH connection and project root"
               umask 077
