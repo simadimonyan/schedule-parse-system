@@ -63,9 +63,33 @@ jobs:
             project=$dir
           done
           if test -z "$project"; then
-            echo "No matching schedule source mount on a running Compose app"
-            docker ps --format '{{.Names}}' | grep -Ei '(^app$|schedul|rasp|^app[-_]|[-_]app[-_])' || :
-            docker inspect -f 'Working directory: {{.Config.WorkingDir}}; mount targets: {{range .Mounts}}{{.Destination}} {{end}}' app 2>/dev/null || :
+            echo "Examining the active Academy Compose service"
+            docker inspect -f 'Service {{index .Config.Labels "com.docker.compose.service"}} project {{index .Config.Labels "com.docker.compose.project"}} cwd {{.Config.WorkingDir}}' academy-app-1
+            root=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' academy-app-1)
+            test "$root" = /opt/academy/current || { echo "Unexpected Compose project root"; exit 1; }
+            cd "$root"
+            docker inspect -f 'App mount targets: {{range .Mounts}}{{.Destination}} {{end}}' academy-app-1
+            docker inspect -f '{{json .Config.Cmd}} {{json .Config.Entrypoint}}' academy-app-1 | grep -oE 'bootRun|gradle|java|[[:alnum:]_.-]+[.]jar' | head -8 || :
+            docker compose -p academy config --format json 2>/dev/null | python3 -c '
+          import json, os,sys,pathlib,re
+          app=json.load(sys.stdin)["services"]["app"]
+          build=app.get("build") or {}
+          print("Has image name",bool(app.get("image")),"mount count",len(app.get("volumes",[])))
+          print("Config keys", sorted(k for k in app.get("environment",{}) if k.startswith(("S3_","SCHEDULE_S3","SPRING_CONFIG","MINIO_"))))
+          context=build.get("context")
+          if context:
+           p=pathlib.Path(context)
+           print("Source build context",p.relative_to(pathlib.Path.cwd()),"Dockerfile",build.get("dockerfile","Dockerfile"))
+           dockerfile=p/build.get("dockerfile","Dockerfile")
+           if dockerfile.is_file():
+            for line in dockerfile.read_text().splitlines():
+             if line.strip().split(" ")[0] in ["FROM","WORKDIR","COPY","CMD","ENTRYPOINT","RUN"] and not re.search("pass|token|key|secret|env|://",line,re.I):
+              print("Build instruction",line[:160])
+           for a in ("build.gradle.kts","settings.gradle.kts","src/main/java/app/service/schedule/ScheduleService.java","src/main/java/app/service/max/MaxService.java","src/main/resources/application.properties"):
+            print(a, "exists" if (p/a).is_file() else "absent")
+          print("Known build files", [str(f) for pattern in ("*/build.gradle.kts","build.gradle.kts","*/Dockerfile","Dockerfile") for f in pathlib.Path(".").glob(pattern)][:16])
+          '
+            echo "Deployment requires the current Academy layout"
             exit 1
           fi
           cd "$project"
