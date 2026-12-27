@@ -94,9 +94,13 @@ compose -f compose.yaml -f "$stage/override" config --quiet
 
 echo "Building and testing the backend on Beget before switching traffic"
 candidate=academy-schedule:$revision
-if ! docker build --progress=plain -t "$candidate" "$stage/build" > "$backup/compile.log" 2>&1; then
+if ! BUILDKIT_PROGRESS=plain docker build -t "$candidate" "$stage/build" > "$backup/compile.log" 2>&1; then
     echo 'Build failed; live app unchanged'
-    grep -E 'error: |Execution failed|> Could not (resolve|find)|[.]java:[0-9]+| FAILED$|FAILURE:|failed to solve:' "$backup/compile.log" | head -15 | cut -c1-158 || :
+    # Do not include application configuration, test output or environment values in public CI logs.
+    grep -iE '(^ERROR|^FAILURE|^Step [0-9]+/|^failed|unknown flag|ERROR:|Execution failed|Could not |[.]java:[0-9]+:| FAILED$|failed to solve:|error response from daemon|no such file|permission denied|timed out|[.]Dockerfile|out of memory|exit code|no space left|not found|cannot |non-zero code|name resolution|connection refused|connection reset|x509:|fatal:|temporary failure|^ >|buildx)' "$backup/compile.log" |
+        grep -Evi 'token|pass(word)?[=:]|secret|access.key|[.]properties[:=]|Authorization|^Step [0-9]+/[0-9]+ : (ARG|ENV)' |
+        sed -E 's#https?://[^ ]+#<url>#g' | tail -18 | cut -c1-165 || :
+    echo "Build log lines: $(wc -l < "$backup/compile.log")"
     exit 1
 fi
 docker tag "$previous" "academy-schedule:before-$revision"
